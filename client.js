@@ -30,10 +30,14 @@ return {
       '.dshbal-float { position: fixed; z-index: 60; width: 36px; height: 36px; border-radius: 50%; border: 1px solid rgba(127,127,127,.45); background: rgba(24,24,28,.8); color: #e8e8e8; display: flex; align-items: center; justify-content: center; cursor: grab; font-size: 15px; line-height: 1; box-shadow: 0 2px 10px rgba(0,0,0,.28); pointer-events: auto; user-select: none; touch-action: none; }',
       '.dshbal-float:hover { background: rgba(42,42,50,.88); }',
       '.dshbal-float:active { cursor: grabbing; }',
+      '.dshbal-toggles { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 0 0 10px; font-size: 12px; }',
+      '.dshbal-toggles label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; opacity: .85; }',
+      '.dshbal-toggles input { margin: 0; cursor: pointer; }',
+      '.dshbal-toggles-title { opacity: .6; }',
     ].join('\n'))
 
-    const labelMap = { 'session': '5小时/会话', 'daily': '每日', '5h': '5小时', 'five_hour': '5小时', 'weekly': '每周', 'week': '每周', 'monthly': '每月', 'month': '每月' }
-    const dockLabelMap = { 'session': '5h', 'daily': '日', '5h': '5h', 'five_hour': '5h', 'weekly': '周', 'week': '周', 'monthly': '月', 'month': '月' }
+    const labelMap = { 'session': '5小时/会话', 'daily': '每日', '5h': '5小时', 'five_hour': '5 小时窗口', 'fiveHour': '5 小时窗口', 'rolling': '5 小时窗口（滚动）', 'weekly': '每周', 'week': '每周', 'monthly': '每月', 'month': '每月' }
+    const dockLabelMap = { 'session': '5h', 'daily': '日', '5h': '5h', 'five_hour': '5h', 'fiveHour': '5h', 'rolling': '5h', 'weekly': '周', 'week': '周', 'monthly': '月', 'month': '月' }
 
     const store = { status: null, listeners: [] }
     function setStore(s) {
@@ -66,6 +70,13 @@ return {
       if (h > 0) return h + ' 小时 ' + m + ' 分'
       if (m > 0) return m + ' 分 ' + sec + ' 秒'
       return sec + ' 秒'
+    }
+
+    // credits 这类小额单位保留两位有效小数，0.0608689 → 0.06、71.516 → 71.52
+    function fmtAmount(n) {
+      if (n === null || n === undefined || !isFinite(n)) return '—'
+      const s = Math.abs(n) >= 100 ? n.toFixed(0) : n.toFixed(2)
+      return s.replace(/(\.\d*[1-9])0+$/, '$1').replace(/\.0+$/, '')
     }
 
     function useStatus() {
@@ -176,15 +187,134 @@ return {
       return React.createElement('div', { className: 'dshbal-card' }, head, sections, cfg)
     }
 
+    // OpenCode Go / CommandCode 通用卡片：窗口 + 余额 + API Key 配置
+    function QuotaCard(props) {
+      const { data, now, keys, sources, provider, title, placeholder, hint } = props
+      const [key, setKey] = React.useState('')
+      const [busy, setBusy] = React.useState(false)
+      const [msg, setMsg] = React.useState('')
+
+      const configured = !!(keys && keys[provider])
+      const source = sources ? sources[provider] : ''
+      const sourceText = source === 'cc-switch'
+        ? '已配置（自动识别自 cc-switch）'
+        : (source === 'credentials' ? '已配置（DSH 凭据）' : (configured ? '已配置' : '未配置'))
+
+      const head = React.createElement('div', { className: 'dshbal-title' }, title)
+      if (data === null || data === undefined) {
+        // Host 没返回这个字段 = 加载的是旧版 Host（多半只刷新了页面没重启 DSH），
+        // 直接说清楚，别让卡片永远转「加载中」。
+        return React.createElement('div', { className: 'dshbal-card' }, head,
+          props.hostMissing === true
+            ? React.createElement('div', { className: 'dshbal-muted' },
+              '当前 Host 未返回该供应商数据。请完整重启 DSH（关闭服务再启动，而不是只刷新页面）加载新版插件。')
+            : '加载中…')
+      }
+
+      const sections = []
+      if (data.error && !data.ok) sections.push(React.createElement('div', { key: 'err', className: 'dshbal-err', style: { marginTop: 4 } }, data.error))
+      if (data.stale && data.error) sections.push(React.createElement('div', { key: 'stale', className: 'dshbal-muted', style: { marginTop: 4 } }, '⚠ 刷新失败：' + data.error + '（显示上次数据）'))
+      for (let wi = 0; wi < (data.windows || []).length; wi++) {
+        const p = data.windows[wi]
+        const name = labelMap[p.level] || p.level
+        const remaining = p.resetMs ? p.resetMs - now : null
+        const hasTotal = p.used !== null && p.used !== undefined && p.total !== null && p.total !== undefined
+        const usedTotal = hasTotal ? '（已用 ' + fmtAmount(p.used) + ' / ' + fmtAmount(p.total) + (p.unit ? ' ' + p.unit : '') + '）' : ''
+        sections.push(React.createElement('div', { key: 'w' + wi, style: { marginTop: 10 } },
+          React.createElement('div', { className: 'dshbal-row' }, React.createElement('span', null, name + usedTotal), React.createElement('span', null, p.percent + '% 已用')),
+          React.createElement('div', { className: 'dshbal-bar' }, React.createElement('div', { className: 'dshbal-bar-fill', style: { width: Math.max(0, Math.min(100, p.percent)) + '%' } })),
+          React.createElement('div', { className: 'dshbal-row' },
+            React.createElement('span', { className: 'dshbal-muted' }, p.resetMs ? '额度重置倒计时' : ''),
+            React.createElement('span', { className: 'dshbal-muted' }, remaining !== null ? fmtCountdown(remaining) : '—'),
+          ),
+        ))
+      }
+      if (data.balance !== null && data.balance !== undefined) {
+        sections.push(React.createElement('div', { key: 'bal', className: 'dshbal-row', style: { marginTop: 10 } },
+          React.createElement('span', null, '套餐剩余'),
+          React.createElement('span', { style: { fontWeight: 600 } }, fmtAmount(data.balance) + ' ' + (data.balanceUnit || '')),
+        ))
+      }
+      if (data.paidBalance !== null && data.paidBalance !== undefined) {
+        sections.push(React.createElement('div', { key: 'paid', className: 'dshbal-row' },
+          React.createElement('span', { className: 'dshbal-muted' }, '付费额度（不随周期清零）'),
+          React.createElement('span', { className: 'dshbal-muted' }, fmtAmount(data.paidBalance) + ' ' + (data.balanceUnit || '')),
+        ))
+      }
+
+      const save = () => {
+        if (busy) return
+        setBusy(true)
+        setMsg('')
+        host.call('set-api-keys', { provider: provider, key: key }).then((s) => {
+          setStore(s)
+          if (s && s.error) { setMsg(String(s.error)); return }
+          const node = s && s[provider]
+          const staleWarn = node && node.stale && node.error
+          setMsg(key ? (staleWarn ? '已保存并刷新 ✓（额度查询暂失败，将自动重试）' : '已保存并刷新 ✓') : '已清除并刷新 ✓')
+          setKey('')
+        }).catch((e) => setMsg(String(e && e.message))).finally(() => setBusy(false))
+      }
+      const clear = () => {
+        if (busy) return
+        setKey('')
+        setBusy(true)
+        setMsg('')
+        host.call('set-api-keys', { provider: provider, key: '' }).then((s) => {
+          setStore(s)
+          setMsg(s && s.error ? s.error : '已清除并刷新 ✓')
+        }).catch((e) => setMsg(String(e && e.message))).finally(() => setBusy(false))
+      }
+
+      const cfg = React.createElement('div', { style: { marginTop: 14, borderTop: '1px dashed rgba(127,127,127,.3)', paddingTop: 10 } },
+        React.createElement('div', { className: 'dshbal-subtitle' }, 'API Key 配置'),
+        React.createElement('div', { className: 'dshbal-muted', style: { marginTop: 4 } }, '状态：' + sourceText),
+        React.createElement('input', { className: 'dshbal-input', type: 'password', placeholder: placeholder, value: key, onChange: (e) => setKey(e.target.value), autoComplete: 'off', spellCheck: false }),
+        React.createElement('div', { style: { marginTop: 8 } },
+          React.createElement('button', { className: 'dshbal-btn', onClick: save, disabled: busy }, busy ? '保存中…' : '保存并刷新'),
+          React.createElement('button', { className: 'dshbal-btn', style: { marginLeft: 8 }, onClick: clear, disabled: busy }, '清除'),
+          msg ? React.createElement('span', { className: 'dshbal-muted', style: { marginLeft: 8 } }, msg) : null,
+        ),
+        React.createElement('div', { className: 'dshbal-muted', style: { marginTop: 6 } }, hint),
+      )
+
+      return React.createElement('div', { className: 'dshbal-card' },
+        head,
+        data.subtitle ? React.createElement('div', { className: 'dshbal-muted' }, '套餐：' + data.subtitle) : null,
+        sections,
+        cfg,
+      )
+    }
+
     function BillingPage() {
       const { status, now } = useStatus()
       const [busy, setBusy] = React.useState(false)
+      const [saving, setSaving] = React.useState('')
       const upd = status && status.at ? '更新于 ' + new Date(status.at).toLocaleTimeString() : ''
+      const vis = (status && status.visibility) || { deepseek: true, volc: true, opencode: true, commandcode: true }
+      const show = (key) => vis[key] !== false
+      const hostHas = (key) => !status || status.error || Object.prototype.hasOwnProperty.call(status, key)
       const click = () => {
         if (busy) return
         setBusy(true)
         forceRefresh().finally(() => setBusy(false))
       }
+      const changeVisibility = (provider, visible) => {
+        if (saving) return
+        setSaving(provider)
+        host.call('set-visibility', { provider: provider, visible: visible }).then((s) => {
+          setStore(s)
+        }).catch((e) => {
+          setStore({ error: String(e && e.message) })
+        }).finally(() => setSaving(''))
+      }
+      const toggle = (provider, label) => React.createElement('label', { key: provider },
+        React.createElement('input', {
+          type: 'checkbox', checked: show(provider), disabled: !!saving,
+          onChange: (e) => changeVisibility(provider, e.target.checked),
+        }),
+        label,
+      )
       return React.createElement('div', { style: { padding: '4px 0' } },
         React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 } },
           React.createElement('div', { style: { fontWeight: 700, fontSize: 15 } }, '模型余额'),
@@ -193,9 +323,28 @@ return {
             React.createElement('span', { className: 'dshbal-muted', style: { marginLeft: 8 } }, upd),
           ),
         ),
+        React.createElement('div', { className: 'dshbal-toggles' },
+          React.createElement('span', { className: 'dshbal-toggles-title' }, '显示：'),
+          toggle('deepseek', 'DeepSeek'),
+          toggle('volc', '火山方舟'),
+          toggle('opencode', 'OpenCode Go'),
+          toggle('commandcode', 'CommandCode'),
+        ),
         status && status.error ? React.createElement('div', { className: 'dshbal-err' }, status.error) : null,
-        React.createElement(DeepSeekCard, { ds: status ? status.deepseek : null }),
-        React.createElement(VolcCard, { volc: status ? status.volc : null, now: now, keys: status ? status.keys : null }),
+        show('deepseek') ? React.createElement(DeepSeekCard, { ds: status ? status.deepseek : null }) : null,
+        show('volc') ? React.createElement(VolcCard, { volc: status ? status.volc : null, now: now, keys: status ? status.keys : null }) : null,
+        show('opencode') ? React.createElement(QuotaCard, {
+          data: status ? status.opencode : null, now: now, keys: status ? status.keys : null, sources: status ? status.sources : null,
+          provider: 'opencode', hostMissing: !hostHas('opencode'), title: 'OpenCode Go',
+          placeholder: 'OPENCODE_GO_API_KEY（opencode.ai/console 的 sk-…）',
+          hint: '获取路径：opencode.ai/console → API Keys（需已订阅 Go / Go Plus）。未手动配置时会自动读取 cc-switch 中已启用的 OpenCode Go 凭据。',
+        }) : null,
+        show('commandcode') ? React.createElement(QuotaCard, {
+          data: status ? status.commandcode : null, now: now, keys: status ? status.keys : null, sources: status ? status.sources : null,
+          provider: 'commandcode', hostMissing: !hostHas('commandcode'), title: 'CommandCode',
+          placeholder: 'COMMANDCODE_API_KEY（commandcode.ai › Studio › API Keys）',
+          hint: '获取路径：commandcode.ai → Studio › API Keys（除 $1 的 Go 套餐外均带 API 访问）。未手动配置时会自动读取 cc-switch 中已启用的 CommandCode 凭据。',
+        }) : null,
       )
     }
 
@@ -203,9 +352,11 @@ return {
       const { status, now } = useStatus()
       if (!status || status.error) return React.createElement('span', { className: 'dshbal-dock' }, '')
       const parts = []
-      const ds = status.deepseek
+      const vis = status.visibility || {}
+      const show = (key) => vis[key] !== false
+      const ds = show('deepseek') ? status.deepseek : null
       if (ds && ds.ok && ds.balances && ds.balances.length) parts.push('DeepSeek ¥' + ds.balances[0].total)
-      const volc = status.volc
+      const volc = show('volc') ? status.volc : null
       if (volc && volc.keysPresent) {
         for (const plan of volc.plans || []) {
           if (!plan.periods || !plan.periods.length) continue
@@ -218,6 +369,19 @@ return {
       } else if (volc) {
         parts.push('火山：未配 AK/SK')
       }
+      const oc = show('opencode') ? status.opencode : null
+      if (oc && oc.ok && oc.windows && oc.windows.length) {
+        parts.push('OpenCode ' + oc.windows.map((p) => (dockLabelMap[p.level] || p.level) + ' ' + p.percent + '%').join(' · '))
+      } else if (oc && oc.error && status.keys && status.keys.opencode) {
+        parts.push('OpenCode 查询失败')
+      }
+      const cc = show('commandcode') ? status.commandcode : null
+      if (cc && cc.ok && cc.windows && cc.windows.length) {
+        parts.push('CommandCode ' + cc.windows.map((p) => (dockLabelMap[p.level] || p.level) + ' ' + p.percent + '%').join(' · ')
+          + (cc.balance !== null && cc.balance !== undefined ? ' · 剩 ' + fmtAmount(cc.balance) : ''))
+      } else if (cc && cc.error && status.keys && status.keys.commandcode) {
+        parts.push('CommandCode 查询失败')
+      }
       if (!parts.length) return React.createElement('span', { className: 'dshbal-dock' }, '')
       return React.createElement('span', { className: 'dshbal-dock', title: '模型余额' }, parts.join(' · '))
     }
@@ -229,7 +393,22 @@ return {
       const dragRef = React.useRef(null)
       const { status } = useStatus()
       const ds = status && status.deepseek
-      const title = (ds && ds.ok && ds.balances && ds.balances.length) ? ('DeepSeek ¥' + ds.balances[0].total + ' — 点击刷新，可拖动') : '刷新模型余额（可拖动）'
+      const vis = (status && status.visibility) || {}
+      const show = (key) => vis[key] !== false
+      const titleParts = []
+      if (ds && ds.ok && ds.balances && ds.balances.length) titleParts.push('DeepSeek ¥' + ds.balances[0].total)
+      const oc = status && show('opencode') ? status.opencode : null
+      if (oc && oc.ok && oc.windows && oc.windows.length) {
+        const m = oc.windows.filter((p) => p.level === 'monthly')[0] || oc.windows[0]
+        titleParts.push('OpenCode 月 ' + m.percent + '%')
+      }
+      const cc = status && show('commandcode') ? status.commandcode : null
+      if (cc && cc.ok && cc.windows && cc.windows.length) {
+        const m = cc.windows.filter((p) => p.level === 'monthly')[0] || cc.windows[0]
+        titleParts.push('CommandCode 月 ' + m.percent + '%' + (cc.balance !== null && cc.balance !== undefined ? '（剩 ' + fmtAmount(cc.balance) + '）' : ''))
+      }
+      titleParts.push('点击刷新，可拖动')
+      const title = titleParts.join(' · ')
       const onPointerDown = (e) => {
         if (busy) return
         dragRef.current = { startX: e.clientX, startY: e.clientY, base: { right: pos.right, bottom: pos.bottom }, moved: false }

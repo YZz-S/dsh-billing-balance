@@ -21,15 +21,29 @@ return {
     const sandboxPolicySvc = ctx.get('sandboxPolicy')
 
     const cwdHint = sandboxPolicySvc !== undefined ? sandboxPolicySvc.workspaceRoot : 'C:\\'
-    const state = { deepseek: null, volc: null, at: 0, keys: null }
+    // 显示控制：哪些供应商参与查询与展示（默认全开），持久化到 ~/.dsh/billing-balance.json
+    const PROVIDERS = ['deepseek', 'volc', 'opencode', 'commandcode']
+    const state = { deepseek: null, volc: null, opencode: null, commandcode: null, at: 0, keys: null, sources: null, visibility: null }
     // 最近一次成功抓取的数据：上游偶发失败时用它顶住页面，避免正确余额/额度被 500 清空
-    const lastGood = { deepseek: null, volc: null }
+    const lastGood = { deepseek: null, volc: null, opencode: null, commandcode: null }
     let inFlight = null
     let nodeExe = ''
+    let ccSwitchCache = { at: 0, value: null }
 
     async function readCredentials() {
-      const out = { deepseekKey: '', volcAk: '', volcSk: '', region: 'cn-beijing', error: '' }
-      if (settingsSvc === undefined || fsSvc === undefined) { out.error = 'settings/fs 服务不可用'; return out }
+      const out = {
+        deepseekKey: '', volcAk: '', volcSk: '',
+        opencodeKey: '', commandcodeKey: '',
+        region: 'cn-beijing', error: '',
+        sources: { opencode: '', commandcode: '' },
+      }
+      if (settingsSvc === undefined || fsSvc === undefined) {
+        out.error = 'settings/fs 服务不可用'
+        const detected = await detectCcSwitchKeys()
+        if (detected.opencode) { out.opencodeKey = detected.opencode; out.sources.opencode = 'cc-switch' }
+        if (detected.commandcode) { out.commandcodeKey = detected.commandcode; out.sources.commandcode = 'cc-switch' }
+        return out
+      }
       try {
         const doc = await settingsSvc.prepareDocument()
         if (doc === undefined) { out.error = '找不到 settings 文档'; return out }
@@ -39,11 +53,15 @@ return {
           const text = await fsSvc.readText(credTarget)
           const grab = function (name) {
             const m = text.match(new RegExp('^\\s*' + name + '\\s*:\\s*(\\S+)', 'm'))
-            return m ? m[1] : ''
+            return m ? m[1].replace(/^["']|["']$/g, '') : ''
           }
           out.deepseekKey = grab('DEEPSEEK_API_KEY')
           out.volcAk = grab('VOLC_ACCESS_KEY') || grab('VOLCENGINE_ACCESS_KEY')
           out.volcSk = grab('VOLC_SECRET_KEY') || grab('VOLCENGINE_SECRET_KEY')
+          out.opencodeKey = grab('OPENCODE_GO_API_KEY') || grab('OPENCODE_API_KEY') || grab('OPENCODE_ZEN_API_KEY')
+          out.commandcodeKey = grab('COMMANDCODE_API_KEY') || grab('COMMAND_CODE_API_KEY')
+          if (out.opencodeKey) out.sources.opencode = 'credentials'
+          if (out.commandcodeKey) out.sources.commandcode = 'credentials'
         }
         const setTarget = await fsSvc.resolve(doc)
         if (setTarget !== undefined) {
@@ -54,6 +72,62 @@ return {
       } catch (e) {
         out.error = '读取配置失败: ' + String(e && e.message)
       }
+
+      // DSH 凭据里没有时，退回 cc-switch 已启用的 provider（与参考项目同源，省去重复粘贴）
+      if (!out.opencodeKey || !out.commandcodeKey) {
+        const detected = await detectCcSwitchKeys()
+        if (!out.opencodeKey && detected.opencode) {
+          out.opencodeKey = detected.opencode
+          out.sources.opencode = 'cc-switch'
+        }
+        if (!out.commandcodeKey && detected.commandcode) {
+          out.commandcodeKey = detected.commandcode
+          out.sources.commandcode = 'cc-switch'
+        }
+      }
+      return out
+    }
+
+    /** 用子进程只读 cc-switch 的 SQLite，识别已启用的 OpenCode Go / CommandCode Key（5 分钟缓存） */
+    async function detectCcSwitchKeys() {
+      if (ccSwitchCache.value !== null && Date.now() - ccSwitchCache.at < 300000) return ccSwitchCache.value
+      const out = { opencode: '', commandcode: '' }
+      const script = [
+        'try {',
+        '  const { DatabaseSync } = require("node:sqlite")',
+        '  const os = require("os"), path = require("path")',
+        '  const db = new DatabaseSync(path.join(os.homedir(), ".cc-switch", "cc-switch.db"), { readOnly: true })',
+        '  const rows = db.prepare("SELECT settings_config, meta FROM providers ORDER BY sort_index, created_at").all()',
+        '  const out = { opencode: "", commandcode: "" }',
+        '  for (const row of rows) {',
+        '    let settings = {}, meta = {}',
+        '    try { settings = JSON.parse(row.settings_config || "{}") } catch (e) { continue }',
+        '    try { meta = JSON.parse(row.meta || "{}") } catch (e) { continue }',
+        '    const script = meta.usage_script || {}',
+        '    if (script.enabled !== true) continue',
+        '    const env = settings.env || {}',
+        '    let key = ""',
+        '    for (const cand of [settings.api_key, settings.apiKey, env.ANTHROPIC_API_KEY, env.ANTHROPIC_AUTH_TOKEN]) {',
+        '      if (typeof cand === "string" && cand.trim()) { key = cand.trim(); break }',
+        '    }',
+        '    if (!key) continue',
+        '    const cp = String(script.codingPlanProvider || "").toLowerCase()',
+        '    const base = String(env.ANTHROPIC_BASE_URL || "") + " " + String(settings.base_url || "")',
+        '    if (!out.opencode && (cp === "opencode_go" || base.indexOf("opencode.ai/zen/go") >= 0)) out.opencode = key',
+        '    else if (!out.commandcode && cp === "command_code") out.commandcode = key',
+        '  }',
+        '  console.log(JSON.stringify(out))',
+        '} catch (e) { console.log(JSON.stringify({ opencode: "", commandcode: "" })) }',
+      ].join('\n')
+      const res = await runNode(script, [], 20000)
+      if (res.exitCode === 0 && res.text.trim()) {
+        try {
+          const parsed = JSON.parse(res.text.trim())
+          if (parsed && typeof parsed.opencode === 'string') out.opencode = parsed.opencode
+          if (parsed && typeof parsed.commandcode === 'string') out.commandcode = parsed.commandcode
+        } catch (e) { /* 自动识别失败不影响手动配置 */ }
+      }
+      ccSwitchCache = { at: Date.now(), value: out }
       return out
     }
 
@@ -87,6 +161,38 @@ return {
       } catch (e) {
         return { exitCode: -2, text: '', errText: 'spawn 失败: ' + String(e && e.message) }
       }
+    }
+
+    async function loadVisibility() {
+      const out = { deepseek: true, volc: true, opencode: true, commandcode: true }
+      const script = [
+        'try {',
+        '  const fs = require("fs"), os = require("os"), path = require("path")',
+        '  console.log(fs.readFileSync(path.join(os.homedir(), ".dsh", "billing-balance.json"), "utf8"))',
+        '} catch (e) { console.log("{}") }',
+      ].join('\n')
+      const res = await runNode(script, [], 15000)
+      try {
+        const body = JSON.parse((res.text || '{}').trim())
+        const src = (body && body.visible) || body || {}
+        for (const key of PROVIDERS) {
+          if (typeof src[key] === 'boolean') out[key] = src[key]
+        }
+      } catch (e) { }
+      return out
+    }
+
+    async function saveVisibility(visible) {
+      const body = { visible: {} }
+      for (const key of PROVIDERS) body.visible[key] = visible[key] !== false
+      const script = [
+        'const fs = require("fs"), os = require("os"), path = require("path")',
+        'const dir = path.join(os.homedir(), ".dsh")',
+        'fs.mkdirSync(dir, { recursive: true })',
+        'fs.writeFileSync(path.join(dir, "billing-balance.json"), process.argv[1])',
+      ].join('\n')
+      const res = await runNode(script, [JSON.stringify(body, null, 2) + '\n'], 15000)
+      if (res.exitCode !== 0) throw new Error(String(res.errText || res.text || '写入失败'))
     }
 
     async function fetchDeepSeek(creds) {
@@ -248,6 +354,195 @@ return {
       }
     }
 
+    // ── OpenCode Go / CommandCode ─────────────────────────────────────────────
+    // 端点与字段口径对齐 api_usage_show_widget / PerfPanel（cc-switch coding_plan.rs）实测：
+    // · OpenCode Go: GET https://opencode.ai/zen/go/v1/usage（Bearer sk-…）→ usage.{rolling,weekly,monthly}
+    // · CommandCode: 官方 CLI 私有 /alpha 路由，credits 池给的是「剩余」，月使用率 = 已花 ÷(已花+剩余)
+    const num = function (v) {
+      if (v === null || v === undefined || v === '') return null
+      const n = typeof v === 'number' ? v : parseFloat(v)
+      return Number.isFinite(n) ? n : null
+    }
+    const round1 = function (n) { return Math.round(n * 10) / 10 }
+    const dateMs = function (v) {
+      if (v === null || v === undefined) return 0
+      if (typeof v === 'number') {
+        if (!Number.isFinite(v) || v <= 0) return 0
+        return v < 1000000000000 ? v * 1000 : v
+      }
+      if (typeof v === 'string') { const t = Date.parse(v); return Number.isFinite(t) ? t : 0 }
+      return 0
+    }
+    const parseOpenCodeUsage = function (body) {
+      const usage = body && body.usage
+      if (!usage || typeof usage !== 'object') return { ok: false, windows: [], plan: '', error: '响应中没有 usage 字段' }
+      const raw = []
+      for (const key of ['rolling', 'weekly', 'monthly']) {
+        const node = usage[key]
+        if (node && typeof node === 'object') raw.push([key, node])
+      }
+      if (!raw.length) return { ok: false, windows: [], plan: '', error: '响应中没有 rolling/weekly/monthly 窗口' }
+      const values = raw.map((pair) => num(pair[1].percent) ?? 0)
+      const fraction = values.every((v) => v >= 0 && v <= 1) && values.some((v) => v > 0)
+      const windows = raw.map((pair) => {
+        let percent = num(pair[1].percent) ?? num(pair[1].usagePercent) ?? 0
+        if (fraction) percent *= 100
+        const used = num(pair[1].usedDollars) ?? num(pair[1].usageDollars)
+        const limit = num(pair[1].limitDollars) ?? num(pair[1].limit)
+        return {
+          level: pair[0],
+          percent: round1(Math.min(100, Math.max(0, percent))),
+          used: used, total: limit, unit: limit === null ? '' : 'USD',
+          resetMs: dateMs(pair[1].resetsAt ?? pair[1].resetAt ?? pair[1].reset_at),
+        }
+      })
+      return { ok: true, windows: windows, plan: String((body && body.plan) || usage.plan || ''), error: '' }
+    }
+    const commandCodePlanLabel = function (planID) {
+      const id = String(planID || '').toLowerCase()
+      if (!id) return ''
+      if (id === 'go') return 'Go'
+      if (id === 'individual-goat' || id === 'goat') return 'GOAT'
+      if (id === 'pro') return 'Pro'
+      if (id === 'max10' || id === 'max_10x' || id === 'max-10x') return 'Max 10x'
+      if (id === 'max20' || id === 'max_20x' || id === 'max-20x') return 'Max 20x'
+      if (id === 'provider') return 'Provider'
+      return planID
+    }
+    const parseCommandCode = function (root, spent, planID, periodEnd, monthlySpent) {
+      const credits = (root && root.credits) || root || {}
+      const monthlyRemain = Math.max(0, num(credits.monthlyCredits) ?? 0)
+      const paidRemain = Math.max(0, num(credits.purchasedCredits) ?? 0) + Math.max(0, num(credits.freeCredits) ?? 0)
+      const pool = monthlyRemain + paidRemain
+      const monthSpent = (monthlySpent !== null && monthlySpent !== undefined)
+        ? monthlySpent
+        : spent * (monthlyRemain / (pool > 0 ? pool : 1))
+      const windowLimits = (root && root.windowLimits) || credits.windowLimits || {}
+      const paygOnly = windowLimits.limited === false
+      const windows = []
+      if (!paygOnly) {
+        for (const pair of [['fiveHour', 'five_hour'], ['weekly', 'weekly']]) {
+          const win = windowLimits[pair[0]]
+          if (!win || typeof win !== 'object') continue
+          const cap = num(win.cap) ?? 0
+          if (!(cap > 0)) continue
+          const used = num(win.used) ?? 0
+          windows.push({ level: pair[1], percent: round1(Math.min(100, Math.max(0, used / cap * 100))), used: used, total: cap, unit: 'credits', resetMs: dateMs(win.resetAt) })
+        }
+      }
+      if (monthlyRemain > 0 || monthSpent > 0) {
+        const allotment = monthSpent + monthlyRemain
+        windows.push({
+          level: 'monthly',
+          percent: allotment > 0 ? round1(Math.min(100, Math.max(0, monthSpent / allotment * 100))) : 0,
+          used: monthSpent, total: allotment, unit: 'credits', resetMs: periodEnd || 0,
+        })
+      }
+      const ok = windows.length > 0 || paidRemain > 0
+      return {
+        ok: ok, windows: windows, subtitle: commandCodePlanLabel(planID),
+        balance: monthlyRemain > 0 ? monthlyRemain : null, balanceUnit: 'credits',
+        paidBalance: paidRemain > 0 ? paidRemain : null, currency: pool > 0 ? 'USD' : '',
+        error: ok ? '' : 'credits 池为 0 且无滚动窗口（套餐可能未生效，检查 Studio › Billing）',
+      }
+    }
+
+    async function fetchOpenCodeGo(creds) {
+      if (!creds.opencodeKey) {
+        return { ok: false, at: 0, windows: [], subtitle: '', error: '未配置 OpenCode Go API Key（opencode.ai/console 的 sk- 密钥）' }
+      }
+      const script = [
+        'async function main() {',
+        '  try {',
+        '    const ctl = new AbortController(); const to = setTimeout(function () { ctl.abort() }, 30000)',
+        '    const r = await fetch(process.argv[1], { headers: { Authorization: "Bearer " + process.argv[2], Accept: "application/json" }, signal: ctl.signal })',
+        '    const t = await r.text(); clearTimeout(to)',
+        '    console.log(JSON.stringify({ status: r.status, text: t, at: Date.now() }))',
+        '  } catch (e) { console.log(JSON.stringify({ status: -1, text: "ERR " + (e && e.message) })) }',
+        '}',
+        'main()',
+      ].join('\n')
+      const res = await runNode(script, ['https://opencode.ai/zen/go/v1/usage', creds.opencodeKey], 45000)
+      if (res.exitCode !== 0) return { ok: false, at: 0, windows: [], subtitle: '', error: String(res.errText || res.text || 'node 退出码 ' + res.exitCode).slice(0, 300) }
+      try {
+        const parsed = JSON.parse(res.text.trim())
+        if (parsed.status === 401 || parsed.status === 403) {
+          return { ok: false, at: 0, windows: [], subtitle: '', error: '鉴权失败 (HTTP ' + parsed.status + ')，请检查 OpenCode Go API Key' }
+        }
+        if (parsed.status !== 200) {
+          let msg = 'HTTP ' + parsed.status
+          try { const b = JSON.parse(parsed.text); if (b && b.error && b.error.message) msg += ': ' + b.error.message } catch (e) { msg += ': ' + String(parsed.text).slice(0, 200) }
+          return { ok: false, at: 0, windows: [], subtitle: '', error: msg }
+        }
+        const body = JSON.parse(parsed.text)
+        const out = parseOpenCodeUsage(body)
+        return { ok: out.ok, at: parsed.at || 0, windows: out.windows, subtitle: out.plan || 'Go', error: out.error }
+      } catch (e) {
+        return { ok: false, at: 0, windows: [], subtitle: '', error: '响应解析失败: ' + String(e && e.message) }
+      }
+    }
+
+    async function fetchCommandCode(creds) {
+      if (!creds.commandcodeKey) {
+        return { ok: false, at: 0, windows: [], subtitle: '', error: '未配置 CommandCode API Key（commandcode.ai › Studio › API Keys）' }
+      }
+      const script = [
+        'const base = "https://api.commandcode.ai"',
+        'async function get(path, key) {',
+        '  const ctl = new AbortController(); const to = setTimeout(function () { ctl.abort() }, 25000)',
+        '  try {',
+        '    const r = await fetch(base + path, { headers: { Authorization: "Bearer " + key, Accept: "application/json" }, signal: ctl.signal })',
+        '    const t = await r.text(); let b = null; try { b = JSON.parse(t) } catch (e) { }',
+        '    return { status: r.status, body: b, text: t }',
+        '  } finally { clearTimeout(to) }',
+        '}',
+        'async function main() {',
+        '  const key = process.argv[1]',
+        '  try {',
+        '    const who = await get("/alpha/whoami?limits=1", key)',
+        '    const org = (who.body && (who.body.org || (who.body.data && who.body.data.org))) || {}',
+        '    const orgId = org && org.id ? String(org.id) : ""',
+        '    const query = function (extra) { const p = []; if (orgId) p.push("orgId=" + encodeURIComponent(orgId)); if (extra) p.push(extra); return p.length ? "?" + p.join("&") : "" }',
+        '    const credits = await get("/alpha/billing/credits" + query(), key)',
+        '    const subs = await get("/alpha/billing/subscriptions" + query(), key)',
+        '    let since = ""',
+        '    if (subs.body && subs.body.data && subs.body.data.currentPeriodStart) since = "since=" + encodeURIComponent(subs.body.data.currentPeriodStart)',
+        '    const summary = await get("/alpha/usage/summary" + query(since), key)',
+        '    console.log(JSON.stringify({ status: 200, at: Date.now(), who: who, credits: credits, subs: subs, summary: summary }))',
+        '  } catch (e) { console.log(JSON.stringify({ status: -1, text: "ERR " + (e && e.message) })) }',
+        '}',
+        'main()',
+      ].join('\n')
+      const res = await runNode(script, [creds.commandcodeKey], 60000)
+      if (res.exitCode !== 0) return { ok: false, at: 0, windows: [], subtitle: '', error: String(res.errText || res.text || 'node 退出码 ' + res.exitCode).slice(0, 300) }
+      try {
+        const parsed = JSON.parse(res.text.trim())
+        if (parsed.status !== 200) return { ok: false, at: 0, windows: [], subtitle: '', error: String(parsed.text || 'HTTP ' + parsed.status).slice(0, 300) }
+        for (const part of [parsed.who, parsed.credits, parsed.subs, parsed.summary]) {
+          if (!part || part.status === 401 || part.status === 403) {
+            return { ok: false, at: 0, windows: [], subtitle: '', error: '鉴权失败 (HTTP ' + (part ? part.status : '?') + ')，请检查 CommandCode API Key' }
+          }
+          if (part.status !== 200) return { ok: false, at: 0, windows: [], subtitle: '', error: 'HTTP ' + part.status }
+        }
+        let periodStart = '', planID = '', periodEnd = 0
+        if (parsed.subs.body && parsed.subs.body.data) {
+          periodStart = String(parsed.subs.body.data.currentPeriodStart || '')
+          planID = String(parsed.subs.body.data.planId || '')
+          periodEnd = dateMs(parsed.subs.body.data.currentPeriodEnd)
+        }
+        const totalCost = num(parsed.summary.body && parsed.summary.body.totalCost)
+        if (totalCost === null) return { ok: false, at: 0, windows: [], subtitle: '', error: 'usage/summary 缺少 totalCost 字段（接口口径可能有变）' }
+        const out = parseCommandCode(parsed.credits.body, totalCost, planID, periodEnd, num(parsed.summary.body.totalMonthlyCredits))
+        return {
+          ok: out.ok, at: parsed.at || 0, windows: out.windows, subtitle: out.subtitle,
+          balance: out.balance, balanceUnit: out.balanceUnit, paidBalance: out.paidBalance,
+          currency: out.currency, error: out.error,
+        }
+      } catch (e) {
+        return { ok: false, at: 0, windows: [], subtitle: '', error: '响应解析失败: ' + String(e && e.message) }
+      }
+    }
+
     // 对写凭据这类会偶发失败的 IO 做有限重试：只重试“快速失败”（如 Windows 上
     // 文件被占用/杀软导致的 EPERM/EBUSY）；慢失败（如凭据文件跨进程锁等待超时）
     // 重试也拿不到锁，直接上抛，避免把 30s 锁等待放大到 90s+。
@@ -279,7 +574,7 @@ return {
       const keep = lastGood[key]
       if (keep) {
         const merged = { ...keep, stale: true, error: fresh && fresh.error ? fresh.error : '' }
-        if (key === 'volc' && fresh && typeof fresh.keysPresent === 'boolean') merged.keysPresent = fresh.keysPresent
+        if (fresh && typeof fresh.keysPresent === 'boolean') merged.keysPresent = fresh.keysPresent
         state[key] = merged
       } else {
         state[key] = fresh
@@ -291,11 +586,23 @@ return {
       if (inFlight !== null) return inFlight
       inFlight = (async () => {
         const creds = await readCredentials()
-        state.keys = { deepseek: !!creds.deepseekKey, volc: !!(creds.volcAk && creds.volcSk) }
-        const results = await Promise.all([fetchDeepSeek(creds), fetchVolc(creds)])
-        const okDeep = mergeState('deepseek', results[0])
-        const okVolc = mergeState('volc', results[1])
-        const freshAt = Math.max(okDeep ? (results[0].at || 0) : 0, okVolc ? (results[1].at || 0) : 0)
+        state.keys = {
+          deepseek: !!creds.deepseekKey,
+          volc: !!(creds.volcAk && creds.volcSk),
+          opencode: !!creds.opencodeKey,
+          commandcode: !!creds.commandcodeKey,
+        }
+        state.sources = creds.sources
+        if (state.visibility === null) state.visibility = await loadVisibility()
+        // 隐藏的供应商不查询，并清空其缓存，避免读数条/悬浮提示残留旧数据
+        const fetchers = { deepseek: fetchDeepSeek, volc: fetchVolc, opencode: fetchOpenCodeGo, commandcode: fetchCommandCode }
+        const visible = PROVIDERS.filter((key) => state.visibility[key] !== false)
+        for (const key of PROVIDERS) {
+          if (!visible.includes(key)) state[key] = null
+        }
+        const results = await Promise.all(visible.map((key) => fetchers[key](creds)))
+        const oks = visible.map((key, i) => mergeState(key, results[i]))
+        const freshAt = Math.max(...visible.map((key, i) => (oks[i] ? (results[i].at || 0) : 0)), 0)
         if (freshAt > 0) state.at = freshAt
         return snapshot()
       })().catch((e) => {
@@ -305,7 +612,11 @@ return {
     }
 
     function snapshot() {
-      return { deepseek: state.deepseek, volc: state.volc, at: state.at, keys: state.keys, region: 'cn-beijing' }
+      return {
+        deepseek: state.deepseek, volc: state.volc,
+        opencode: state.opencode, commandcode: state.commandcode,
+        at: state.at, keys: state.keys, sources: state.sources, visibility: state.visibility, region: 'cn-beijing',
+      }
     }
 
     harness.handle('get-status', async () => snapshot())
@@ -325,6 +636,50 @@ return {
         }
       } catch (e) {
         ctx.logger.warn('billing-balance: 保存火山密钥失败: ' + String(e && e.message))
+        return { ok: false, error: '保存失败: ' + String(e && e.message) }
+      }
+      await refresh()
+      return snapshot()
+    })
+    harness.handle('set-visibility', async (args) => {
+      const provider = args && typeof args.provider === 'string' ? args.provider.trim().toLowerCase() : ''
+      const visible = args && typeof args.visible === 'boolean' ? args.visible : null
+      if (!PROVIDERS.includes(provider)) return { ok: false, error: 'provider 必须是 ' + PROVIDERS.join(' / ') }
+      if (visible === null) return { ok: false, error: 'visible 必须是布尔值' }
+      if (state.visibility === null) state.visibility = await loadVisibility()
+      const next = { ...state.visibility, [provider]: visible }
+      try {
+        await saveVisibility(next)
+      } catch (e) {
+        ctx.logger.warn('billing-balance: 保存显示设置失败: ' + String(e && e.message))
+        return { ok: false, error: '保存显示设置失败: ' + String(e && e.message) }
+      }
+      state.visibility = next
+      await refresh()
+      return snapshot()
+    })
+    harness.handle('set-api-keys', async (args) => {
+      if (credSvc === undefined) return { ok: false, error: 'credentials 服务不可用，请手动编辑 ~/.dsh/.credentials.yaml' }
+      const provider = args && typeof args.provider === 'string' ? args.provider.trim().toLowerCase() : ''
+      const key = args && typeof args.key === 'string' ? args.key.trim() : ''
+      const spec = {
+        opencode: { name: 'OPENCODE_GO_API_KEY', aliases: ['OPENCODE_API_KEY', 'OPENCODE_ZEN_API_KEY'] },
+        commandcode: { name: 'COMMANDCODE_API_KEY', aliases: ['COMMAND_CODE_API_KEY'] },
+      }[provider]
+      if (!spec) return { ok: false, error: 'provider 必须是 opencode 或 commandcode' }
+      try {
+        if (key) {
+          await withRetry(() => credSvc.set(spec.name, key), 3, 250)
+          for (const alias of spec.aliases) {
+            try { await credSvc.unset(alias) } catch (e) { }
+          }
+        } else {
+          for (const name of [spec.name].concat(spec.aliases)) {
+            try { await withRetry(() => credSvc.unset(name), 3, 250) } catch (e) { }
+          }
+        }
+      } catch (e) {
+        ctx.logger.warn('billing-balance: 保存 ' + provider + ' API Key 失败: ' + String(e && e.message))
         return { ok: false, error: '保存失败: ' + String(e && e.message) }
       }
       await refresh()
