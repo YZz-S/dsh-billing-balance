@@ -12,7 +12,7 @@
 
 ## English
 
-[中文](#中文) · [← Back to DeepSeekHarnessPlugins](../README.md)
+[中文](#中文) · [← Back to DeepSeekHarnessPlugins](https://github.com/YZz-S/DeepSeekHarnessPlugins)
 
 ### Features
 
