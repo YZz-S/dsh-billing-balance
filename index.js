@@ -567,6 +567,12 @@ export function apply(ctx) {
     }
   }
 
+  function finiteNumber(value) {
+    if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null
+    const number = Number(value)
+    return Number.isFinite(number) ? number : null
+  }
+
   function parsePlan(product, resp) {
     let body = null
     try { body = JSON.parse(resp.text) } catch (e) { return { product: product, periods: [], error: '响应解析失败' } }
@@ -576,22 +582,27 @@ export function apply(ctx) {
     }
     const result = (body && body.Result) || body || {}
     const arr = Array.isArray(result.QuotaUsage) ? result.QuotaUsage : (Array.isArray(result.Usages) ? result.Usages : (Array.isArray(result.Details) ? result.Details : []))
-    // Agent Plan 的 GetAFPUsage 返回的是 AFPDaily/AFPFiveHour/AFPWeekly/AFPMonthly 对象结构
+    // Agent Plan 的 GetAFPUsage 返回 AFPDaily/AFPFiveHour/AFPWeekly/AFPMonthly 对象结构
     // （不是 QuotaUsage[] 数组），这里把对象桶转成与 QuotaUsage 相同形状的 items。
     const AFP_WINDOWS = [
       ['AFPDaily', 'daily'], ['AFPFiveHour', '5h'], ['AFPWeekly', 'weekly'], ['AFPMonthly', 'monthly'],
     ]
     const afpItems = []
-    for (const [key, label] of AFP_WINDOWS) {
-      const bucket = result[key]
-      if (bucket && typeof bucket === 'object') {
-        afpItems.push({
-          Level: label,
-          Percent: bucket.Quota ? ((bucket.Used || 0) / bucket.Quota) * 100 : 0,
-          ResetTime: bucket.ResetTime,
-          Used: bucket.Used,
-          Total: bucket.Quota,
-        })
+    if (product === 'agent-plan' && !arr.length) {
+      for (const [key, label] of AFP_WINDOWS) {
+        const bucket = result[key]
+        if (bucket && typeof bucket === 'object') {
+          const quota = finiteNumber(bucket.Quota)
+          if (quota !== null && quota <= 0) continue
+          const used = bucket.Used == null ? 0 : finiteNumber(bucket.Used)
+          afpItems.push({
+            Level: label,
+            Percent: quota ? ((used || 0) / quota) * 100 : 0,
+            ResetTime: bucket.ResetTime,
+            Used: used,
+            Total: quota,
+          })
+        }
       }
     }
     const merged = arr.length ? arr : afpItems
@@ -599,9 +610,17 @@ export function apply(ctx) {
     for (const item of merged) {
       const level = String(item.Level || item.Type || item.Period || item.Label || item.Window || '')
       if (!level) continue
+      const total = product === 'agent-plan'
+        ? finiteNumber(item.Total == null ? item.Quota : item.Total)
+        : (typeof item.Total === 'number' && isFinite(item.Total) ? item.Total : null)
+      const used = product === 'agent-plan'
+        ? finiteNumber(item.Used)
+        : (typeof item.Used === 'number' && isFinite(item.Used) ? item.Used : null)
+      if (product === 'agent-plan' && total !== null && total <= 0) continue
       let pct = item.Percent
       if (pct == null) pct = item.UsedPercent
       if (pct == null) pct = item.UsagePercent
+      if (pct == null && product === 'agent-plan' && total !== null && total > 0 && used !== null) pct = (used / total) * 100
       if (typeof pct !== 'number') pct = parseFloat(pct)
       if (typeof pct !== 'number' || !isFinite(pct)) pct = 0
       let resetMs = 0
@@ -610,10 +629,6 @@ export function apply(ctx) {
         if (typeof rt === 'string') { const d = Date.parse(rt); if (isFinite(d)) resetMs = d }
         else if (typeof rt === 'number' && rt > 0) { resetMs = rt < 1000000000000 ? rt * 1000 : rt }
       }
-      let used = null
-      let total = null
-      if (typeof item.Used === 'number' && isFinite(item.Used)) used = item.Used
-      if (typeof item.Total === 'number' && isFinite(item.Total)) total = item.Total
       periods.push({ level: level, percent: Math.round(pct * 10) / 10, used: used, total: total, resetMs: resetMs })
     }
     return { product: product, periods: periods, error: '' }
