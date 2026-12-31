@@ -271,6 +271,11 @@ AK/SK 获取：火山引擎控制台 → 右上角账号头像 → API 访问密
 
 ### 更新记录
 
+- **v0.3.1**（2026-12）：修复只订阅火山 Coding Plan 时仍显示空的「Agent Plan 额度」区块（#6，by [@BearBin1215](https://github.com/BearBin1215)）——
+  - 火山 `GetAFPUsage` 在未开通 Agent Plan 时也会返回 `AFPDaily/AFPFiveHour/AFPWeekly/AFPMonthly` 桶（`Quota=0`）；现在只在 `product` 为 `agent-plan` 且响应不含 `QuotaUsage/Usages/Details` 数组时读取这些桶，并跳过 `Quota <= 0` 的窗口；四个桶全为零时 `periods` 为空，面板与读数条不再显示该区块；
+  - `Used`/`Total` 改经 `finiteNumber()` 读取，兼容上游把数值返回为字符串（此前会被丢弃，界面缺失「已用 / 总额」）；上游未给 `Percent` 时按 `Used/Total` 计算百分比；
+  - `host.js` 内嵌 worker 代码同步同一套逻辑。
+
 - **v0.3.0**（2025）：新增 OpenCode Go 与 CommandCode 额度监控——
   - OpenCode Go：5 小时（滚动）/ 周 / 月三个窗口的已用百分比与重置倒计时；
   - CommandCode：GOAT / Pro / Max 套餐的 5 小时 / 周 / 月窗口、套餐剩余 credits 与付费额度；

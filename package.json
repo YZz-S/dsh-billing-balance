@@ -1,6 +1,6 @@
 {
   "name": "dsh-billing-balance",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "DeepSeek Harness (dsh) 模型余额插件：DeepSeek 官方 API 余额 + 火山方舟 Coding/Agent Plan + OpenCode Go + CommandCode 套餐额度窗口（5小时/周/月）与重置倒计时显示。",
   "type": "module",
   "main": "index.js",
